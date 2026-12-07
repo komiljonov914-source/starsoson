@@ -16,8 +16,11 @@ import re
 
 import sqlite3
 
+import tempfile
+
 import uuid
 
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -40,7 +43,13 @@ from aiogram.fsm.state import State, StatesGroup
 
 from aiogram.fsm.storage.memory import MemoryStorage
 
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import (
+    CallbackQuery,
+    FSInputFile,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
 
 from aiosqlite import connect
 
@@ -391,7 +400,10 @@ def admin_panel_kb(enabled: bool = True) -> InlineKeyboardMarkup:
             [b("💰 Narxlarni o‘zgartirish", "admin:prices", "primary")],
             [b("📢 Kanal sozlamalari", "admin:channel", "primary"), b("👑 VIP tizimi", "admin:vip", "primary")],
             [b("💳 Avto-to'lov holati", "admin:autopay", "primary")],
-            [b("📢 Log kanalni tekshirish", "admin:logtest", "primary")],
+            [
+                b("📢 Log kanalni tekshirish", "admin:logtest", "primary"),
+                b("💾 Baza backup", "admin:backup", "success"),
+            ],
             [b(*toggle)],
             [b("🏠 Bosh menyu", "menu:main", "primary")],
         ]
@@ -3274,6 +3286,81 @@ async def logtest(c: CallbackQuery, bot: Bot):
         )
 
     await c.answer("✅ Log kanalga test xabari yuborildi.")
+
+
+def _build_sqlite_backup(src_path: str, dst_path: str) -> tuple[int, int, int, int]:
+    """WAL rejimidagi jonli SQLite bazadan yaxlit bitta .db nusxa oladi va statistikani qaytaradi."""
+    with (
+        closing(sqlite3.connect(src_path, timeout=30)) as src,
+        closing(sqlite3.connect(dst_path)) as dst,
+    ):
+        src.backup(dst)
+
+    with closing(sqlite3.connect(dst_path)) as check_db:
+        users_cnt = check_db.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        orders_cnt = check_db.execute("SELECT COUNT(*) FROM orders").fetchone()[0]
+        done_cnt, total_uzs = check_db.execute(
+            "SELECT COUNT(*), COALESCE(SUM(amount_uzs), 0) FROM orders WHERE status='completed'"
+        ).fetchone()
+    return int(users_cnt), int(orders_cnt), int(done_cnt), int(total_uzs)
+
+
+async def send_db_backup(bot: Bot, chat_id: int) -> None:
+    src = str(Path(DB_PATH).expanduser())
+    if not os.path.exists(src):
+        await bot.send_message(chat_id, f"❌ Baza fayli topilmadi: <code>{src}</code>")
+        return
+
+    fd, tmp_path = tempfile.mkstemp(prefix="premiumhub_backup_", suffix=".db")
+    os.close(fd)
+    try:
+        users_cnt, orders_cnt, done_cnt, total_uzs = await asyncio.to_thread(
+            _build_sqlite_backup, src, tmp_path
+        )
+        size_kb = os.path.getsize(tmp_path) / 1024
+        uz_now = datetime.now(timezone(timedelta(hours=5)))
+        filename = f"premiumhub_{uz_now.strftime('%Y%m%d_%H%M%S')}.db"
+        caption = (
+            "💾 <b>StarsOson baza zaxira nusxasi (Backup)</b>\n\n"
+            f"🕒 Vaqt: <b>{uz_now.strftime('%Y-%m-%d %H:%M:%S')} (UZT)</b>\n"
+            f"👥 Foydalanuvchilar: <b>{users_cnt} ta</b>\n"
+            f"📦 Buyurtmalar: <b>{orders_cnt} ta</b> (✅ {done_cnt} ta bajarilgan)\n"
+            f"💰 Jami savdo: <b>{money(total_uzs)} so'm</b>\n"
+            f"📁 Hajmi: <b>{size_kb:.1f} KB</b>\n\n"
+            "📌 <i>Yangi serverga ko'chirganda ushbu fayl nomini "
+            "<code>premiumhub.db</code> qilib <code>DATA_DIR</code> papkasiga joylang.</i>"
+        )
+        await bot.send_document(
+            chat_id,
+            document=FSInputFile(tmp_path, filename=filename),
+            caption=caption,
+        )
+    except Exception as exc:
+        log.exception("Baza backup yuborishda xato")
+        await bot.send_message(
+            chat_id,
+            f"❌ Backup olishda xato yuz berdi:\n<code>{str(exc)[:300]}</code>",
+        )
+    finally:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+
+
+@router.message(Command("backup"))
+async def backup_cmd(m: Message, bot: Bot):
+    if m.from_user.id not in ADMIN_IDS:
+        return
+    await send_db_backup(bot, m.chat.id)
+
+
+@router.callback_query(F.data == "admin:backup")
+async def admin_backup_cb(c: CallbackQuery, bot: Bot):
+    if c.from_user.id not in ADMIN_IDS:
+        return await c.answer("Ruxsat yo‘q.", show_alert=True)
+    await c.answer("📦 Baza nusxasi tayyorlanmoqda...")
+    await send_db_backup(bot, c.message.chat.id)
 
 
 
